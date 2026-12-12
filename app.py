@@ -22,7 +22,7 @@ def load_parquets(s3_uri: str) -> pd.DataFrame:
 # S3 Path that you wish to connect
 data = "s3://globalpartners-project-sampollack/gold/customer-metrics/"
 
-# Load all three datasets
+# Load the dataset
 @st.cache_data(ttl=600)
 def load_all_data():
     df = load_parquets(data)
