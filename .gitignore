@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Credentials and secrets
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# AWS
+.aws/
+
+# Data files
+*.parquet
+*.csv
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE
+.vscode/
