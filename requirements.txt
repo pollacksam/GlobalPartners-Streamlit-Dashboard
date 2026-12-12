@@ -4,3 +4,4 @@ plotly
 numpy
 fsspec
 s3fs
+boto3
