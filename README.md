@@ -62,11 +62,46 @@ This table’s data was also fully intact with no null values across all records
 
 ## Data Pipeline Architecture.
 
-My pipeline design is based on the medallion architecture system design that brings Microsoft SQL Server tables into a Streamlit dashboard. To begin, I hosted my SQL Server instance in Amazon RDS before running a bronze-level Glue job that extracts and ingests the data stored within the GlobalPartners database. To encrypt the credentials and perform this Glue job securely, I stored my SQL Server master login credentials into a secret with AWS Secrets Manager. This data is then stored within an S3 bucket bronze folder to host a record of the raw data captured from the data source. Once this is completed, the silver-level Glue job then updates the table schemas, removes any unnecessary columns, and stores the results into the silver folder within the same S3 bucket to maintain transformed records of the tables later used for analysis. Finally, the gold-level Glue job joins common columns between the order_items and order_item_options tables to produce a single transformed table that is ready for metrics calculations. This gold layer table is then loaded into VS Code where Streamlit can access and visualize the data into meaningful charts and insights.
+My pipeline follows a medallion architecture that integrates Microsoft SQL Server, AWS Glue, Amazon S3, and Streamlit. The SQL Server database is hosted in Amazon RDS, with database credentials securely managed through AWS Secrets Manager.
 
-## Daily Scheduling and Failure Reload Mechanism.
+- **Bronze Layer:** Extracts raw SQL Server tables and stores them in Amazon S3.
+- **Silver Layer:** Standardizes schemas, cleans inconsistent values, removes unnecessary fields, and prepares transactional data for analysis.
+- **Gold Layer:** Joins transformed datasets and uses PySpark to precompute eight analytical datasets covering customer metrics, CLV, RFM, churn, loyalty, sales trends, restaurant performance, and restaurant anomalies.
+- **Presentation Layer:** Uses Streamlit to visualize analytical datasets stored in Amazon S3, reducing dashboard-side computation by performing business metric calculations upstream.
 
-Once I completed building each AWS Glue job for the medallion architecture, I created a workflow orchestration to run all Glue jobs chronologically, with triggers built in to only run the subsequent Glue job(s) if the preceding job status was successful. That way, we wouldn’t risk corrupt data from feeding into the final Streamlit dashboard. This workflow was built for daily data feed updates so as to provide consistently refreshed metrics into the dashboard. I also configured an SNS topic and an EventBridge rule to send failure alerts to my personal email in the event that any of the Glue jobs fail within this daily Glue workflow.
+The pipeline uses versioned Parquet datasets and release manifests to support data lineage, reproducible execution, and selective failure recovery.
+
+## Workflow Orchestration and Failure Recovery.
+
+I built an AWS Glue workflow to orchestrate the Bronze, Silver, and Gold jobs using dependency-based triggers. The two Silver jobs execute in parallel following successful Bronze ingestion, while the Gold job executes only after both Silver jobs succeed. The workflow is designed to support daily data refreshes and is currently initiated manually. AWS EventBridge and SNS provide email notifications in the event of job failures.
+
+To improve pipeline resilience, reduce unnecessary compute costs, and preserve data integrity, I implemented a checkpoint-based failure recovery mechanism using the following AWS services and design principles:
+
+- **AWS Lambda:** Orchestrates recovery by selectively re-executing unsuccessful jobs and their required downstream dependencies.
+- **Amazon DynamoDB:** Maintains recovery state, enforces recovery attempt limits, and prevents concurrent controller executions through conditional locking.
+- **Amazon S3:** Stores versioned datasets, immutable release manifests, and SHA-256 metadata hashes to preserve data lineage and validate recovery inputs.
+- **AWS EventBridge:** Monitors active recovery attempts every minute and advances execution as job dependencies are satisfied.
+- **AWS IAM:** Restricts recovery permissions and protects controller-owned authorization metadata from unauthorized modification.
+
+Each Glue job supports one native retry, followed by a maximum of one controller-managed recovery attempt per logical workflow. Recovery reuses previously committed datasets rather than repeating successful upstream jobs or performing a fresh SQL Server extraction.
+
+### Failure Recovery Validation.
+
+I validated the implementation through 36 automated unit tests and 39 live AWS validation checks. During a controlled failure scenario, I intentionally stopped one Silver job and successfully recovered the pipeline without re-executing the Bronze job or the successful Silver job.
+
+| Validation Metric | Result |
+| --- | --- |
+| Automated unit tests | 36/36 passed |
+| Live recovery validation checks | 39/39 passed |
+| Controller recovery attempts | 1 |
+| Unnecessary upstream job executions | 0 |
+| Gold datasets successfully recovered | 8/8 |
+| Gold output record count discrepancies | 0 |
+| Final recovery status | RECOVERED |
+
+All eight recovered Gold datasets matched the record counts of the successful normal workflow execution, demonstrating successful selective recovery, dependency enforcement, and metadata integrity.
+
+Recovery is currently initiated manually, with subsequent recovery orchestration and monitoring handled automatically.
 
 ## Metrics
 
