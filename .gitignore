@@ -25,3 +25,23 @@ venv/
 
 # Local ETL validation utilities
 validate_integrated_gold.py
+
+# Recovery deployment artifacts
+deployment/
+prepared/
+backups/
+rollback/
+*.zip
+*-receipt.json
+preparation-manifest.json
+
+# Environment-specific deployment utilities
+activate_recovery.py
+deploy-recovery.ps1
+integrate_glue_recovery.py
+validate_recovery.py
+
+# Test artifacts
+.pytest_cache/
+.coverage
+htmlcov/

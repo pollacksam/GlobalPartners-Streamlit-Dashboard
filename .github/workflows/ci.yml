@@ -1,4 +1,3 @@
-
 name: GlobalPartners Streamlit CI
 
 on:
@@ -13,6 +12,14 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
+
+    env:
+      AWS_DEFAULT_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: testing
+      AWS_SECRET_ACCESS_KEY: testing
+      AWS_SESSION_TOKEN: testing
+      AWS_EC2_METADATA_DISABLED: "true"
+      PYTHONPATH: ${{ github.workspace }}/recovery
 
     steps:
       - name: Checkout repository
@@ -34,7 +41,11 @@ jobs:
 
       - name: Check Python syntax
         run: |
-          python -m compileall -q app.py etl-files
+          python -m compileall -q app.py etl-files recovery tests scripts
+
+      - name: Run recovery unit tests
+        run: |
+          python -m unittest discover -s tests -p "test_*.py" -v
 
       - name: Check dependency compatibility
         run: |
