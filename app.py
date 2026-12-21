@@ -3,38 +3,166 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import numpy as np
+import boto3
+import json
+import re
+from datetime import datetime
+from io import BytesIO
+from urllib.parse import urlparse
 
 # 2. S3 data loading and caching
 st.set_page_config(page_title="GlobalPartners Dashboard", layout="wide")
 
-# Read parquet file or partitioned parquet files within folder using Streamlit's native connection
-@st.cache_data(ttl=600)
-def load_parquets(s3_uri: str) -> pd.DataFrame:
-    return pd.read_parquet(
-        s3_uri,
-        engine="pyarrow",
-        storage_options={
-            "key": st.secrets["AWS_ACCESS_KEY_ID"],
-            "secret": st.secrets["AWS_SECRET_ACCESS_KEY"],
-        },
+BUCKET = "globalpartners-project-sampollack"
+GOLD_DATASETS = (
+    "customer-metrics", "clv", "rfm", "churn", "sales-trends",
+    "loyalty", "restaurant-performance", "restaurant-anomaly-summary",
+)
+
+
+def s3_client():
+    return boto3.client(
+        "s3",
+        aws_access_key_id=st.secrets["AWS_ACCESS_KEY_ID"],
+        aws_secret_access_key=st.secrets["AWS_SECRET_ACCESS_KEY"],
+        region_name=st.secrets["AWS_DEFAULT_REGION"],
     )
 
-# S3 Path that you wish to connect
-data = "s3://globalpartners-project-sampollack/gold/customer-metrics/"
 
-# Load the dataset
-@st.cache_data(ttl=600)
-def load_all_data():
-    df = load_parquets(data)
+def execution_id(manifest, job_name):
+    run = manifest["job_run_id"]
+    eid = manifest["execution_id"]
+    if (manifest["job_name"] != job_name
+            or not re.fullmatch(r"jr_[0-9a-f]+", run)
+            or not re.fullmatch(re.escape(run) + r"-[0-9a-f]{32}", eid)):
+        raise ValueError("Invalid release identity")
+    return eid
 
-    return df
 
+def validate_dataset(manifest, name, path, allow_empty=False):
+    count = manifest["record_count"]
+    if (manifest["dataset"] != name or manifest["dataset_path"] != path
+            or type(count) is not int or count < 0
+            or (count == 0 and not allow_empty)):
+        raise ValueError(f"Invalid dataset metadata: {name}")
+    return count
+
+
+def validate_release(release):
+    eid = execution_id(release, "globalpartners-gold-customer-metrics")
+    published = datetime.fromisoformat(release["published_at_utc"])
+    if published.tzinfo is None:
+        raise ValueError("Release timestamp has no timezone")
+    datasets = release["datasets"]
+    if set(datasets) != set(GOLD_DATASETS):
+        raise ValueError("Unexpected Gold dataset set")
+    counts = {}
+    for name, manifest in datasets.items():
+        path = f"s3://{BUCKET}/gold-versions/{eid}/{name}/"
+        if (any(manifest[k] != release[k] for k in
+                ("job_name", "job_run_id", "execution_id"))
+                or manifest["rejected_record_count"] != 0):
+            raise ValueError(f"Inconsistent Gold dataset: {name}")
+        counts[path] = validate_dataset(
+            manifest, f"gold-{name}", path, name == "restaurant-anomaly-summary"
+        )
+    lineage = release["bronze_lineage"]
+    bronze_id = execution_id(lineage, "globalpartners-rds-extraction")
+    if lineage["release_manifest_path"] != f"s3://{BUCKET}/bronze-versions/{bronze_id}/release.json":
+        raise ValueError("Invalid Bronze release path")
+    silver = release["silver_inputs"]
+    if set(silver) != {"order-items", "order-item-options"}:
+        raise ValueError("Unexpected Silver input set")
+    for name, table in (("order-items", "order_items"),
+                        ("order-item-options", "order_item_options")):
+        manifest = silver[name]
+        sid = execution_id(manifest, f"globalpartners-silver-{name}")
+        spath = f"s3://{BUCKET}/silver-versions/{name}/{sid}/"
+        scount = validate_dataset(manifest, f"silver-{name}", spath)
+        bronze = manifest["bronze_input"]
+        if any(bronze[k] != lineage[k] for k in
+               ("job_name", "job_run_id", "execution_id")):
+            raise ValueError("Inconsistent Bronze lineage")
+        bpath = f"s3://{BUCKET}/bronze-versions/{bronze_id}/{table}/"
+        bcount = validate_dataset(bronze, f"bronze-{table}", bpath)
+        rejected = manifest["rejected_record_count"]
+        if (type(rejected) is not int or rejected < 0
+                or bcount != scount + rejected
+                or bronze["rejected_record_count"] != 0):
+            raise ValueError("Bronze/Silver record reconciliation failed")
+        counts[spath] = scount
+        counts[bpath] = bcount
+    return counts
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_current_release():
+    s3 = s3_client()
+    response = s3.get_object(Bucket=BUCKET, Key="gold/current.json")
+    with response["Body"] as body:
+        release = json.load(body)
+    validate_release(release)
+    return release
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def read_versioned_parquets(s3_uri, expected_count):
+    parsed = urlparse(s3_uri)
+    prefix = parsed.path.lstrip("/")
+    if parsed.scheme != "s3" or parsed.netloc != BUCKET:
+        raise ValueError("Unexpected dataset bucket")
+    s3 = s3_client()
+    keys = sorted(
+        obj["Key"]
+        for page in s3.get_paginator("list_objects_v2").paginate(
+            Bucket=BUCKET, Prefix=prefix
+        )
+        for obj in page.get("Contents", [])
+        if obj["Key"].endswith(".parquet")
+    )
+    if not keys:
+        raise FileNotFoundError("No Parquet files in published dataset")
+    frames = []
+    for key in keys:
+        response = s3.get_object(Bucket=BUCKET, Key=key)
+        with response["Body"] as body:
+            frames.append(pd.read_parquet(BytesIO(body.read()), engine="pyarrow"))
+    result = pd.concat(frames, ignore_index=True)
+    if len(result) != expected_count:
+        raise ValueError("Published dataset record count mismatch")
+    return result
+
+
+def load_parquets(s3_uri):
+    try:
+        return read_versioned_parquets(s3_uri, release_counts[s3_uri])
+    except Exception:
+        st.error("Unable to read or validate the published dataset.")
+        st.stop()
+
+
+# Resolve one authoritative snapshot for the entire dashboard rerun.
 try:
-    df = load_all_data()
-
-except Exception as e:
-    st.error(f"Unable to load S3 dataset: {e}")
+    release = load_current_release()
+    release_counts = validate_release(release)
+    datasets = release["datasets"]
+    data = datasets["customer-metrics"]["dataset_path"]
+    clv_data = datasets["clv"]["dataset_path"]
+    rfm_data = datasets["rfm"]["dataset_path"]
+    churn_data = datasets["churn"]["dataset_path"]
+    sales_trends_data = datasets["sales-trends"]["dataset_path"]
+    loyalty_data = datasets["loyalty"]["dataset_path"]
+    restaurant_performance_data = datasets["restaurant-performance"]["dataset_path"]
+    restaurant_anomaly_data = datasets["restaurant-anomaly-summary"]["dataset_path"]
+    silver_input = release["silver_inputs"]["order-items"]
+    silver_data = silver_input["dataset_path"]
+    bronze_path = silver_input["bronze_input"]["dataset_path"]
+except Exception:
+    st.error("Unable to resolve the current Gold release. Check S3 access and release metadata.")
     st.stop()
+
+st.caption(f"Data published: {release['published_at_utc'][:19].replace('T', ' ')} UTC")
+df = load_parquets(data)
 
 
 # Dashboard Navigation
@@ -65,7 +193,6 @@ if dashboard_section == "Customer Analytics":
     st.header("Customer Lifetime Value")
     st.caption("Customer spending patterns and lifetime value segmentation.")
 
-    
     # Customer Analytics: Anomaly Filter
 
     st.subheader("Data Quality Filter")
@@ -79,92 +206,53 @@ if dashboard_section == "Customer Analytics":
         )
     )
 
-    # Create a separate working dataset
-    clv_source = df.copy()
+    # Load precomputed customer-level CLV Gold dataset
+    try:
+        customer_clv = load_parquets(clv_data)
 
-    # Identify the 12 previously investigated anomalous records
+    except Exception as e:
+        st.error(f"Unable to load Gold CLV dataset: {e}")
+        st.stop()
+
+    # Identify the established anomalous line items for display
     price_anomaly = (
-        pd.to_numeric(clv_source["item_price"], errors="coerce") > 500
+        pd.to_numeric(df["item_price"], errors="coerce") > 500
     )
 
     quantity_anomaly = (
-        pd.to_numeric(clv_source["item_quantity"], errors="coerce") > 100
+        pd.to_numeric(df["item_quantity"], errors="coerce") > 100
     )
 
-    anomaly_mask = price_anomaly | quantity_anomaly
+    anomaly_count = int((price_anomaly | quantity_anomaly).sum())
 
-    anomaly_count = int(anomaly_mask.sum())
-
-    # Display anomaly information
     st.caption(
         f"{anomaly_count:,} line items identified as anomalous "
         "using the established price and quantity thresholds."
     )
 
-    # Optionally exclude anomalous records
-    if exclude_anomalies:
-        clv_source = clv_source.loc[~anomaly_mask].copy()
+    # Select the appropriate precomputed Gold dataset
+    selected_anomaly_filter = (
+        "Anomalies Excluded"
+        if exclude_anomalies
+        else "All Records"
+    )
 
+    customer_clv = customer_clv.loc[
+        customer_clv["anomaly_filter"] == selected_anomaly_filter
+    ].copy()
+
+    if exclude_anomalies:
         st.info(
             f"Excluded {anomaly_count:,} anomalous line items "
             "from Customer Lifetime Value calculations."
         )
 
-    # Prepare customer-level dataset
-    clv_df = clv_source[
-        ["user_id", "order_id", "revenue"]
-    ].copy()
-
-    # Ensure revenue is numeric
-    clv_df["revenue"] = pd.to_numeric(
-        clv_df["revenue"], errors="coerce"
-    )
-
-    # Exclude records without customer ID or valid revenue
-    clv_df = clv_df.dropna(
-        subset=["user_id", "revenue"]
-    )
-
-
-    # Ensure revenue is numeric
-    clv_df["revenue"] = pd.to_numeric(
-        clv_df["revenue"], errors="coerce"
-    )
-
-    # Exclude records without a customer ID or valid revenue
-    clv_df = clv_df.dropna(subset=["user_id", "revenue"])
-
-    # Aggregate revenue and order count by customer
-    customer_clv = (
-        clv_df
-        .groupby("user_id", as_index=False)
-        .agg(
-            customer_clv=("revenue", "sum"),
-            order_count=("order_id", "nunique")
-        )
-    )
-
-    # Calculate customer percentile ranking
-    customer_clv["clv_percentile"] = (
-        customer_clv["customer_clv"]
-        .rank(method="average", pct=True)
-    )
-
-    # Assign CLV segments
-    customer_clv["clv_segment"] = np.select(
-        [
-            customer_clv["clv_percentile"] <= 0.20,
-            customer_clv["clv_percentile"] <= 0.80
-        ],
-        [
-            "Low CLV",
-            "Medium CLV"
-        ],
-        default="High CLV"
-    )
-
-    # Establish segment ordering
-    segment_order = ["Low CLV", "Medium CLV", "High CLV"]
+    # Establish CLV segment ordering
+    segment_order = [
+        "Low CLV",
+        "Medium CLV",
+        "High CLV"
+    ]
 
     customer_clv["clv_segment"] = pd.Categorical(
         customer_clv["clv_segment"],
@@ -172,7 +260,7 @@ if dashboard_section == "Customer Analytics":
         ordered=True
     )
 
-    # Summarize customer segments
+    # Summarize precomputed customer-level CLV results
     clv_summary = (
         customer_clv
         .groupby("clv_segment", observed=False)
@@ -185,7 +273,7 @@ if dashboard_section == "Customer Analytics":
         .reset_index()
     )
 
-    # Calculate revenue contribution
+    # Calculate revenue contribution by segment
     total_revenue = customer_clv["customer_clv"].sum()
 
     clv_summary["revenue_contribution"] = (
@@ -194,7 +282,7 @@ if dashboard_section == "Customer Analytics":
         else 0
     )
 
-    # KPI calculations
+    # KPI calculations using Gold CLV data
     total_customers = len(customer_clv)
 
     average_clv = customer_clv["customer_clv"].mean()
@@ -244,7 +332,7 @@ if dashboard_section == "Customer Analytics":
         textposition="outside"
     )
 
-    st.plotly_chart(fig_segment, use_container_width=True)
+    st.plotly_chart(fig_segment, width='stretch')
 
     # Revenue contribution by segment
     fig_revenue = px.pie(
@@ -265,7 +353,7 @@ if dashboard_section == "Customer Analytics":
         )
     )
 
-    st.plotly_chart(fig_revenue, use_container_width=True)
+    st.plotly_chart(fig_revenue, width='stretch')
 
     # Customer CLV distribution
     fig_clv_distribution = px.histogram(
@@ -286,7 +374,7 @@ if dashboard_section == "Customer Analytics":
 
     st.plotly_chart(
         fig_clv_distribution,
-        use_container_width=True
+        width='stretch'
     )
 
     # Top 10 customers by CLV
@@ -315,7 +403,7 @@ if dashboard_section == "Customer Analytics":
 
     st.plotly_chart(
         fig_top_customers,
-        use_container_width=True
+        width='stretch'
     )
 
     # Customer-level CLV table
@@ -364,149 +452,18 @@ if dashboard_section == "Customer Analytics":
         format_func=lambda x: f"Last {x} Months"
     )
 
-    # Prepare the RFM source dataset
-    rfm_source = df[
-        ["user_id", "order_id", "creation_time_utc", "revenue"]
+        
+    # Load precomputed RFM dataset from Gold
+    try:
+        rfm_source = load_parquets(rfm_data)
+    except Exception as e:
+        st.error(f"Unable to load Gold RFM dataset: {e}")
+        st.stop()
+
+    # Filter Gold records to the selected analysis period
+    customer_rfm = rfm_source[
+        rfm_source["lookback_months"] == lookback_months
     ].copy()
-
-    # Convert relevant columns to appropriate data types
-    rfm_source["revenue"] = pd.to_numeric(
-        rfm_source["revenue"], errors="coerce"
-    )
-
-    rfm_source["creation_time_utc"] = pd.to_datetime(
-        rfm_source["creation_time_utc"],
-        errors="coerce",
-        utc=True
-    )
-
-    # Remove records with missing customer, order, date, or revenue
-    rfm_source = rfm_source.dropna(
-        subset=[
-            "user_id",
-            "order_id",
-            "creation_time_utc",
-            "revenue"
-        ]
-    )
-
-    # Establish the analysis date using the latest transaction in the dataset
-    reference_date = rfm_source["creation_time_utc"].max().normalize()
-
-    # Establish the lookback window
-    window_start = (
-        reference_date - pd.DateOffset(months=lookback_months)
-    )
-
-    # Aggregate line-item revenue into individual customer orders
-    rfm_orders = (
-        rfm_source
-        .groupby(["user_id", "order_id"], as_index=False)
-        .agg(
-            order_revenue=("revenue", "sum"),
-            order_date=("creation_time_utc", "min")
-        )
-    )
-
-    # Calculate each customer's most recent purchase date
-    customer_recency = (
-        rfm_orders
-        .groupby("user_id", as_index=False)
-        .agg(
-            last_purchase=("order_date", "max")
-        )
-    )
-
-    customer_recency["recency_days"] = (
-        reference_date - customer_recency["last_purchase"].dt.normalize()
-    ).dt.days
-
-    # Restrict purchases to the selected lookback period
-    recent_orders = rfm_orders[
-        (rfm_orders["order_date"] >= window_start)
-        & (rfm_orders["order_date"] <= reference_date)
-    ].copy()
-
-    # Calculate frequency and monetary value within the lookback period
-    customer_rfm = (
-        recent_orders
-        .groupby("user_id", as_index=False)
-        .agg(
-            frequency=("order_id", "nunique"),
-            monetary=("order_revenue", "sum")
-        )
-    )
-
-    # Include customers who have not purchased within the lookback period
-    customer_rfm = customer_recency.merge(
-        customer_rfm,
-        on="user_id",
-        how="left"
-    )
-
-    customer_rfm[["frequency", "monetary"]] = (
-        customer_rfm[["frequency", "monetary"]]
-        .fillna(0)
-    )
-
-    # Assign RFM scores from 1 to 5
-    # Recency: lower number of days is better
-    customer_rfm["R_score"] = (
-        6 - np.ceil(
-            customer_rfm["recency_days"].rank(
-                method="average", pct=True
-            ) * 5
-        )
-    ).clip(1, 5).astype(int)
-
-    # Frequency: more purchases is better
-    customer_rfm["F_score"] = np.ceil(
-        customer_rfm["frequency"].rank(
-            method="average", pct=True
-        ) * 5
-    ).clip(1, 5).astype(int)
-
-    # Monetary: higher spending is better
-    customer_rfm["M_score"] = np.ceil(
-        customer_rfm["monetary"].rank(
-            method="average", pct=True
-        ) * 5
-    ).clip(1, 5).astype(int)
-
-    # Ensure customers with no purchases in the period receive
-    # the lowest Frequency and Monetary scores
-    customer_rfm.loc[
-        customer_rfm["frequency"] == 0, "F_score"
-    ] = 1
-
-    customer_rfm.loc[
-        customer_rfm["monetary"] == 0, "M_score"
-    ] = 1
-
-    # Assign customer segments using the RFM scores
-    customer_rfm["customer_segment"] = np.select(
-        [
-            (
-                (customer_rfm["R_score"] >= 4)
-                & (customer_rfm["F_score"] >= 4)
-                & (customer_rfm["M_score"] >= 4)
-            ),
-            (
-                (customer_rfm["R_score"] >= 4)
-                & (customer_rfm["F_score"] <= 2)
-            ),
-            (
-                (customer_rfm["R_score"] <= 2)
-                & (customer_rfm["F_score"] <= 2)
-            )
-        ],
-        [
-            "VIP",
-            "New Customer",
-            "Churn Risk"
-        ],
-        default="Other"
-    )
 
     # Summarize customer segments
     rfm_summary = (
@@ -522,15 +479,15 @@ if dashboard_section == "Customer Analytics":
     )
 
     # Calculate customer percentage by segment
+    total_rfm_customers = customer_rfm["user_id"].nunique()
+
     rfm_summary["customer_percentage"] = (
         rfm_summary["customer_count"]
-        / customer_rfm["user_id"].nunique() * 100
+        / total_rfm_customers * 100
     )
 
     # Display RFM summary metrics
     st.subheader("RFM Customer Segments")
-
-    total_rfm_customers = customer_rfm["user_id"].nunique()
 
     vip_count = (
         customer_rfm["customer_segment"] == "VIP"
@@ -607,7 +564,7 @@ if dashboard_section == "Customer Analytics":
 
     st.plotly_chart(
         fig_rfm_segments,
-        use_container_width=True
+        width='stretch'
     )
 
     # Average spending by RFM segment
@@ -629,7 +586,7 @@ if dashboard_section == "Customer Analytics":
 
     st.plotly_chart(
         fig_rfm_spending,
-        use_container_width=True
+        width='stretch'
     )
 
     # Display customer-level RFM details
@@ -707,175 +664,18 @@ if dashboard_section == "Customer Analytics":
         format_func=lambda x: f"Last {x} Months vs. Previous {x} Months",
         key="churn_spend_period"
     )
+    
+    # Load precomputed Churn dataset from Gold
+    try:
+        churn_source = load_parquets(churn_data)
+    except Exception as e:
+        st.error(f"Unable to load Gold Churn dataset: {e}")
+        st.stop()
 
-    # Prepare customer activity dataset
-    churn_source = df[
-        ["user_id", "order_id", "creation_time_utc", "revenue"]
+    # Filter Gold records to the selected comparison period
+    customer_activity = churn_source[
+        churn_source["lookback_months"] == spend_period_months
     ].copy()
-
-    churn_source["revenue"] = pd.to_numeric(
-        churn_source["revenue"],
-        errors="coerce"
-    )
-
-    churn_source["creation_time_utc"] = pd.to_datetime(
-        churn_source["creation_time_utc"],
-        errors="coerce",
-        utc=True
-    )
-
-    # Remove records without a customer, order, or purchase date
-    churn_source = churn_source.dropna(
-        subset=[
-            "user_id",
-            "order_id",
-            "creation_time_utc"
-        ]
-    )
-
-    # Establish the reference date using the latest dataset transaction
-    churn_reference_date = (
-        churn_source["creation_time_utc"].max().normalize()
-    )
-
-    # Aggregate line-item revenue into individual customer orders
-    churn_orders = (
-        churn_source
-        .groupby(["user_id", "order_id"], as_index=False)
-        .agg(
-            order_revenue=("revenue", "sum"),
-            order_date=("creation_time_utc", "min")
-        )
-    )
-
-    # Sort orders chronologically for each customer
-    churn_orders = churn_orders.sort_values(
-        ["user_id", "order_date"]
-    )
-
-    # Calculate the number of days between consecutive orders
-    churn_orders["order_gap_days"] = (
-        churn_orders
-        .groupby("user_id")["order_date"]
-        .diff()
-        .dt.total_seconds() / 86400
-    )
-
-    # Calculate customer activity metrics
-    customer_activity = (
-        churn_orders
-        .groupby("user_id", as_index=False)
-        .agg(
-            last_order_date=("order_date", "max"),
-            average_order_gap=("order_gap_days", "mean"),
-            total_orders=("order_id", "nunique")
-        )
-    )
-
-    # Calculate days since each customer's last order
-    customer_activity["days_since_last_order"] = (
-        churn_reference_date
-        - customer_activity["last_order_date"].dt.normalize()
-    ).dt.days
-
-    # Establish the two spending comparison windows
-    recent_period_start = (
-        churn_reference_date
-        - pd.DateOffset(months=spend_period_months)
-    )
-
-    previous_period_start = (
-        churn_reference_date
-        - pd.DateOffset(months=spend_period_months * 2)
-    )
-
-    # Include transactions occurring throughout the latest dataset date
-    period_end_exclusive = (
-        churn_reference_date + pd.Timedelta(days=1)
-    )
-
-    # Calculate spending in the most recent period
-    recent_period_spend = (
-        churn_orders[
-            (churn_orders["order_date"] >= recent_period_start)
-            & (churn_orders["order_date"] < period_end_exclusive)
-        ]
-        .groupby("user_id", as_index=False)
-        .agg(
-            recent_spend=("order_revenue", "sum")
-        )
-    )
-
-    # Calculate spending in the preceding comparison period
-    previous_period_spend = (
-        churn_orders[
-            (churn_orders["order_date"] >= previous_period_start)
-            & (churn_orders["order_date"] < recent_period_start)
-        ]
-        .groupby("user_id", as_index=False)
-        .agg(
-            previous_spend=("order_revenue", "sum")
-        )
-    )
-
-    # Combine spending metrics with customer activity
-    customer_activity = customer_activity.merge(
-        recent_period_spend,
-        on="user_id",
-        how="left"
-    )
-
-    customer_activity = customer_activity.merge(
-        previous_period_spend,
-        on="user_id",
-        how="left"
-    )
-
-    customer_activity[
-        ["recent_spend", "previous_spend"]
-    ] = customer_activity[
-        ["recent_spend", "previous_spend"]
-    ].fillna(0)
-
-    # Calculate percentage change in spending
-    # If previous spending is zero and recent spending is positive,
-    # percentage change is undefined rather than infinite.
-    customer_activity["spend_change_pct"] = np.where(
-        customer_activity["previous_spend"] > 0,
-        (
-            (
-                customer_activity["recent_spend"]
-                - customer_activity["previous_spend"]
-            )
-            / customer_activity["previous_spend"]
-        ) * 100,
-        np.where(
-            customer_activity["recent_spend"] == 0,
-            0,
-            np.nan
-        )
-    )
-
-    # Explain cases where percentage change cannot be calculated
-    customer_activity["spend_change_status"] = np.where(
-        (customer_activity["previous_spend"] == 0)
-        & (customer_activity["recent_spend"] > 0),
-        "No previous-period spending",
-        "Calculated"
-    )
-
-    # Assign customer activity classifications
-    customer_activity["churn_status"] = np.select(
-        [
-            customer_activity["days_since_last_order"] > 45,
-            customer_activity["days_since_last_order"] > 30
-        ],
-        [
-            "At Risk",
-            "Monitor"
-        ],
-        default="Active"
-    )
 
     # Summarize customer activity classifications
     churn_summary = (
@@ -967,7 +767,7 @@ if dashboard_section == "Customer Analytics":
 
     st.plotly_chart(
         fig_churn_status,
-        use_container_width=True
+        width="stretch"
     )
 
     # Customer-level activity details
@@ -1041,10 +841,6 @@ if dashboard_section == "Customer Analytics":
         "undefined percentage change when current spending is positive."
     )
 
-
-
-
-
 # SALES & REVENUE
 elif dashboard_section == "Sales & Revenue":
 
@@ -1060,75 +856,18 @@ elif dashboard_section == "Sales & Revenue":
         "sales performance across restaurants, item categories, "
         "and time of day."
     )
+    
+    # Load precomputed Sales Trends dataset from Gold
+    try:
+        sales_df = load_parquets(sales_trends_data)
+    except Exception as e:
+        st.error(f"Unable to load Gold Sales Trends dataset: {e}")
+        st.stop()
 
-    # Prepare sales dataset
-    sales_df = df[
-        [
-            "order_id",
-            "restaurant_id",
-            "item_category",
-            "creation_time_utc",
-            "revenue",
-            "item_price",
-            "item_quantity",
-            "user_id",
-            "is_loyalty"
-        ]
-    ].copy()
-
-    # Convert revenue and anomaly fields to numeric
-    for col in ["revenue", "item_price", "item_quantity"]:
-        sales_df[col] = pd.to_numeric(
-            sales_df[col],
-            errors="coerce"
-        )
-
-    # Convert columns to appropriate data types
-    sales_df["revenue"] = pd.to_numeric(
-        sales_df["revenue"],
+    # Ensure sales date is in datetime format
+    sales_df["sales_date"] = pd.to_datetime(
+        sales_df["sales_date"],
         errors="coerce"
-    )
-
-    sales_df["creation_time_utc"] = pd.to_datetime(
-        sales_df["creation_time_utc"],
-        errors="coerce",
-        utc=True
-    )
-
-    # Remove records without valid dates or revenue
-    sales_df = sales_df.dropna(
-        subset=["order_id", "creation_time_utc", "revenue"]
-    )
-
-    # Standardize missing dimension values
-    sales_df["restaurant_id"] = (
-        sales_df["restaurant_id"].fillna("Unknown").astype(str)
-    )
-
-    sales_df["item_category"] = (
-        sales_df["item_category"].fillna("Unknown").astype(str)
-    )
-
-    # Create time-of-day categories using UTC timestamps
-    sales_df["hour"] = sales_df["creation_time_utc"].dt.hour
-
-    sales_df["time_of_day"] = np.select(
-        [
-            sales_df["hour"] < 6,
-            sales_df["hour"] < 12,
-            sales_df["hour"] < 18
-        ],
-        [
-            "Overnight",
-            "Morning",
-            "Afternoon"
-        ],
-        default="Evening"
-    )
-
-    # Remove timezone information after retaining UTC clock time
-    sales_df["sales_timestamp"] = (
-        sales_df["creation_time_utc"].dt.tz_localize(None)
     )
 
     # Create filter controls
@@ -1157,10 +896,10 @@ elif dashboard_section == "Sales & Revenue":
 
     with filter_col3:
         loyalty_groups = st.multiselect(
-        "Filter Loyalty Status",
-        options=["Loyalty Members", "Non-Members"],
-        default=["Loyalty Members", "Non-Members"]
-    )
+            "Filter Loyalty Status",
+            options=["Loyalty Members", "Non-Members"],
+            default=["Loyalty Members", "Non-Members"]
+        )
 
     # Optional filters for individual dimensions
     filter_col4, filter_col5, filter_col6 = st.columns(3)
@@ -1200,16 +939,9 @@ elif dashboard_section == "Sales & Revenue":
             "or item quantity exceeds 100."
         )
     )
+
     # Apply selected filters
     sales_filtered = sales_df.copy()
-
-    sales_filtered["loyalty_group"] = (
-            sales_filtered["is_loyalty"]
-            .map({
-                True: "Loyalty Members",
-                False: "Non-Members"
-            })
-        )
 
     sales_filtered = sales_filtered[
         sales_filtered["loyalty_group"].isin(loyalty_groups)
@@ -1220,48 +952,42 @@ elif dashboard_section == "Sales & Revenue":
             sales_filtered["restaurant_id"].isin(
                 selected_restaurants
             )
-        ]
+        ].copy()
 
     if selected_categories:
         sales_filtered = sales_filtered[
             sales_filtered["item_category"].isin(
                 selected_categories
             )
-        ]
+        ].copy()
 
     if selected_times:
         sales_filtered = sales_filtered[
             sales_filtered["time_of_day"].isin(
                 selected_times
             )
-        ]
+        ].copy()
 
     # Create separate dataset for revenue trend analysis
     sales_trend_filtered = sales_filtered.copy()
 
-    # Optionally exclude anomalous line items
+    # Determine which revenue measure to use
     if exclude_sales_anomalies:
 
-        price_anomaly = (
-            sales_trend_filtered["item_price"] > 500
+        trend_revenue_column = "non_anomalous_revenue"
+
+        # Count anomalous line items within the selected filters
+        anomaly_count = int(
+            sales_trend_filtered["anomalous_line_items"].sum()
         )
-
-        quantity_anomaly = (
-            sales_trend_filtered["item_quantity"] > 100
-        )
-
-        anomaly_mask = price_anomaly | quantity_anomaly
-
-        anomaly_count = int(anomaly_mask.sum())
-
-        sales_trend_filtered = sales_trend_filtered.loc[
-            ~anomaly_mask
-        ].copy()
 
         st.caption(
             f"Excluded {anomaly_count:,} anomalous line items "
             "from the revenue trend analysis."
         )
+
+    else:
+        trend_revenue_column = "total_revenue"
 
     # Stop if filters return no records
     if sales_filtered.empty:
@@ -1269,30 +995,24 @@ elif dashboard_section == "Sales & Revenue":
             "No sales records match the selected filters."
         )
 
-    elif sales_trend_filtered.empty:
-        st.warning(
-            "No sales records remain after excluding anomalous "
-            "line items. Try disabling the anomaly filter."
-        )
-
     else:
 
         # Determine aggregation frequency
         if aggregation == "Daily":
             sales_trend_filtered["sales_period"] = (
-                sales_trend_filtered["sales_timestamp"].dt.floor("D")
+                sales_trend_filtered["sales_date"].dt.floor("D")
             )
 
         elif aggregation == "Weekly":
             sales_trend_filtered["sales_period"] = (
-                sales_trend_filtered["sales_timestamp"]
+                sales_trend_filtered["sales_date"]
                 .dt.to_period("W-SUN")
                 .dt.start_time
             )
 
         else:
             sales_trend_filtered["sales_period"] = (
-                sales_trend_filtered["sales_timestamp"]
+                sales_trend_filtered["sales_date"]
                 .dt.to_period("M")
                 .dt.start_time
             )
@@ -1320,14 +1040,14 @@ elif dashboard_section == "Sales & Revenue":
             sales_trend_filtered
             .groupby(grouping_columns, as_index=False)
             .agg(
-                total_revenue=("revenue", "sum"),
+                total_revenue=(trend_revenue_column, "sum"),
                 total_orders=("order_id", "nunique")
             )
             .sort_values("sales_period")
         )
 
         # Calculate overall KPIs
-        total_sales_revenue = sales_filtered["revenue"].sum()
+        total_sales_revenue = sales_filtered["total_revenue"].sum()
 
         total_sales_orders = (
             sales_filtered["order_id"].nunique()
@@ -1335,7 +1055,7 @@ elif dashboard_section == "Sales & Revenue":
 
         average_order_revenue = (
             sales_filtered
-            .groupby("order_id")["revenue"]
+            .groupby("order_id")["total_revenue"]
             .sum()
             .mean()
         )
@@ -1404,7 +1124,7 @@ elif dashboard_section == "Sales & Revenue":
 
         st.plotly_chart(
             fig_sales_trend,
-            use_container_width=True
+            width="stretch"
         )
 
         # Display revenue summary table
@@ -1452,70 +1172,18 @@ elif dashboard_section == "Sales & Revenue":
         "between loyalty members and non-members."
     )
 
-    # Build customer-level loyalty dataset from the full Gold dataset
-    loyalty_source = df[
-        ["user_id", "order_id", "revenue", "is_loyalty",
-            "creation_time_utc"]
-    ].copy()
+    # Load customer-level Gold loyalty dataset
+    loyalty_source = load_parquets(loyalty_data)
 
-    loyalty_source["revenue"] = pd.to_numeric(
-        loyalty_source["revenue"], errors="coerce"
-    )
-
-    loyalty_source["creation_time_utc"] = pd.to_datetime(
-        loyalty_source["creation_time_utc"],
-        errors="coerce",
-        utc=True
-    )
-
-    # Exclude records without a customer ID or loyalty status
-    loyalty_source = loyalty_source.dropna(
-        subset=["user_id", "is_loyalty", "order_id", "revenue"]
-    )
-
-    # Assign each customer their most recent loyalty status
-    customer_loyalty_status = (
-        loyalty_source
-        .sort_values("creation_time_utc")
-        .groupby("user_id")["is_loyalty"]
-        .last()
-        .rename("is_loyalty")
-    )
-
-    # Aggregate transaction data to the customer level
-    customer_metrics = (
-        loyalty_source
-        .groupby("user_id")
-        .agg(
-            lifetime_spend=("revenue", "sum"),
-            total_orders=("order_id", "nunique")
-        )
-        .join(customer_loyalty_status)
-        .reset_index()
-    )
-
-    # Assign readable loyalty group labels
-    customer_metrics["loyalty_group"] = (
-        customer_metrics["is_loyalty"]
-        .map({
-            True: "Loyalty Members",
-            False: "Non-Members"
-        })
-    )
-
-    loyalty_filtered = customer_metrics[
-        customer_metrics["loyalty_group"].isin(loyalty_groups)
+    # Apply the existing loyalty status filter
+    loyalty_filtered = loyalty_source[
+        loyalty_source["loyalty_group"].isin(loyalty_groups)
     ].copy()
 
     if loyalty_filtered.empty:
         st.warning("Select at least one loyalty status to view the metrics.")
 
     else:
-        # Identify repeat customers
-        loyalty_filtered["is_repeat_customer"] = (
-            loyalty_filtered["total_orders"] > 1
-        )
-
         # Calculate customer-level metrics by loyalty group
         loyalty_summary = (
             loyalty_filtered
@@ -1574,119 +1242,33 @@ elif dashboard_section == "Restaurant Performance":
     st.divider()
 
     # 8. Top-Performing Locations
+   
+    # Load pre-aggregated Gold restaurant performance dataset
+    restaurant_performance = load_parquets(
+        restaurant_performance_data
+    )
 
-    # Prepare restaurant-level source data
-    restaurant_df = df[
+    # Keep only Restaurant Performance columns
+    restaurant_performance = restaurant_performance[
         [
             "restaurant_id",
-            "order_id",
-            "revenue",
-            "creation_time_utc",
-            "item_price",
-            "item_quantity",
-            "user_id"
+            "total_revenue",
+            "total_orders",
+            "average_order_value",
+            "average_orders_per_day",
+            "average_orders_per_week",
+            "average_orders_per_month"
         ]
     ].copy()
 
-    restaurant_df["revenue"] = pd.to_numeric(
-        restaurant_df["revenue"], errors="coerce"
-    )
-
-    restaurant_df["creation_time_utc"] = pd.to_datetime(
-        restaurant_df["creation_time_utc"],
-        errors="coerce",
-        utc=True
-    )
-
-    restaurant_df["restaurant_id"] = (
-        restaurant_df["restaurant_id"].fillna("Unknown").astype(str)
-    )
-
-    restaurant_df = restaurant_df.dropna(
-        subset=["order_id", "revenue", "creation_time_utc"]
-    )
-
-    # Aggregate line items into individual orders
-    restaurant_orders = (
-        restaurant_df
-        .groupby(["restaurant_id", "order_id"], as_index=False)
-        .agg(
-            order_revenue=("revenue", "sum"),
-            order_date=("creation_time_utc", "min")
-        )
-    )
-
-    # Calculate restaurant-level revenue and average order value
-    restaurant_performance = (
-        restaurant_orders
-        .groupby("restaurant_id")
-        .agg(
-            total_revenue=("order_revenue", "sum"),
-            total_orders=("order_id", "nunique"),
-            average_order_value=("order_revenue", "mean")
-        )
-        .reset_index()
-    )
-
-    # Calculate average orders per active day
-    restaurant_orders["sales_day"] = (
-        restaurant_orders["order_date"].dt.date
-    )
-
-    daily_orders = (
-        restaurant_orders
-        .groupby(["restaurant_id", "sales_day"])["order_id"]
-        .nunique()
-        .groupby("restaurant_id")
-        .mean()
-        .rename("avg_orders_per_day")
-    )
-
-    # Calculate average orders per active week
-    restaurant_orders["sales_week"] = (
-        restaurant_orders["order_date"]
-        .dt.to_period("W-SUN")
-    )
-
-    weekly_orders = (
-        restaurant_orders
-        .groupby(["restaurant_id", "sales_week"])["order_id"]
-        .nunique()
-        .groupby("restaurant_id")
-        .mean()
-        .rename("avg_orders_per_week")
-    )
-
-    # Calculate average orders per active month
-    restaurant_orders["sales_month"] = (
-        restaurant_orders["order_date"]
-        .dt.to_period("M")
-    )
-
-    monthly_orders = (
-        restaurant_orders
-        .groupby(["restaurant_id", "sales_month"])["order_id"]
-        .nunique()
-        .groupby("restaurant_id")
-        .mean()
-        .rename("avg_orders_per_month")
-    )
-
-    # Combine all restaurant metrics
-    restaurant_performance = (
-        restaurant_performance
-        .join(daily_orders, on="restaurant_id")
-        .join(weekly_orders, on="restaurant_id")
-        .join(monthly_orders, on="restaurant_id")
-    )
-
-    # Rank restaurants by total revenue
+    # Sort by revenue
     restaurant_performance = (
         restaurant_performance
         .sort_values("total_revenue", ascending=False)
         .reset_index(drop=True)
     )
 
+    # Add revenue ranking
     restaurant_performance.insert(
         0,
         "revenue_rank",
@@ -1714,15 +1296,15 @@ elif dashboard_section == "Restaurant Performance":
             "Average Order Value",
             format="$%.2f"
         ),
-        "avg_orders_per_day": st.column_config.NumberColumn(
+        "average_orders_per_day": st.column_config.NumberColumn(
             "Avg. Orders / Day",
             format="%.2f"
         ),
-        "avg_orders_per_week": st.column_config.NumberColumn(
+        "average_orders_per_week": st.column_config.NumberColumn(
             "Avg. Orders / Week",
             format="%.2f"
         ),
-        "avg_orders_per_month": st.column_config.NumberColumn(
+        "average_orders_per_month": st.column_config.NumberColumn(
             "Avg. Orders / Month",
             format="%.2f"
         )
@@ -1770,7 +1352,7 @@ elif dashboard_section == "Restaurant Performance":
 
         st.plotly_chart(
             fig,
-            use_container_width=True
+            width='stretch'
         )
 
     # LOCATION PERFORMANCE RANKINGS
@@ -1832,62 +1414,13 @@ elif dashboard_section == "Restaurant Performance":
         "Review unusual line items by restaurant, using the same "
         "price and quantity thresholds applied during SQL diagnostics."
     )
+  
+    # Load pre-aggregated Gold restaurant anomaly summary
+    anomaly_summary = load_parquets(restaurant_anomaly_data)
 
-    # Convert anomaly fields to numeric
-    anomaly_df = restaurant_df.copy()
-
-    anomaly_df["item_price"] = pd.to_numeric(
-        anomaly_df["item_price"], errors="coerce"
-    )
-
-    anomaly_df["item_quantity"] = pd.to_numeric(
-        anomaly_df["item_quantity"], errors="coerce"
-    )
-
-    # Define anomaly conditions
-    anomaly_df["high_price_flag"] = (
-        anomaly_df["item_price"] > 500
-    )
-
-    anomaly_df["high_quantity_flag"] = (
-        anomaly_df["item_quantity"] > 100
-    )
-
-    anomaly_df["flagged_flag"] = (
-        anomaly_df["high_price_flag"]
-        | anomaly_df["high_quantity_flag"]
-    )
-
-    anomaly_df["missing_user_flag"] = (
-        anomaly_df["user_id"].isna()
-    )
-
-    # Aggregate anomaly statistics by restaurant
+    # Preserve the original ranking and filtering behavior
     anomaly_summary = (
-        anomaly_df
-        .groupby("restaurant_id")
-        .agg(
-            total_records=("restaurant_id", "size"),
-            flagged_records=("flagged_flag", "sum"),
-            high_price_records=("high_price_flag", "sum"),
-            high_quantity_records=("high_quantity_flag", "sum"),
-            missing_user_records=("missing_user_flag", "sum")
-        )
-        .reset_index()
-    )
-
-    # Calculate percentage of records flagged
-    anomaly_summary["flagged_percentage"] = (
-        anomaly_summary["flagged_records"]
-        / anomaly_summary["total_records"]
-        * 100
-    )
-
-    # Match SQL query: only show restaurants with flagged records
-    anomaly_summary = (
-        anomaly_summary[
-            anomaly_summary["flagged_records"] > 0
-        ]
+        anomaly_summary
         .sort_values("flagged_percentage", ascending=False)
         .reset_index(drop=True)
     )
@@ -1927,9 +1460,6 @@ elif dashboard_section == "Restaurant Performance":
             )
         }
     )
-
-
-
 
 # DATA QUALITY & DIAGNOSTICS
 elif dashboard_section == "Data Quality & Diagnostics":
@@ -1973,7 +1503,11 @@ elif dashboard_section == "Data Quality & Diagnostics":
     # Aggregate revenue at the individual order level
     customer_orders = (
         diagnostic_df
-        .groupby(["user_id", "order_id"], as_index=False)
+        .groupby(
+            ["user_id", "order_id"],
+            as_index=False,
+            dropna=False
+        )
         .agg(
             order_revenue=("revenue", "sum"),
             order_date=("creation_time_utc", "min")
@@ -1983,7 +1517,11 @@ elif dashboard_section == "Data Quality & Diagnostics":
     # Summarize customer purchasing behavior
     customer_diagnostics = (
         customer_orders
-        .groupby("user_id", as_index=False)
+        .groupby(
+            "user_id",
+            as_index=False,
+            dropna=False
+        )
         .agg(
             total_spend=("order_revenue", "sum"),
             total_orders=("order_id", "nunique"),
@@ -2049,7 +1587,8 @@ elif dashboard_section == "Data Quality & Diagnostics":
         df
         .groupby(
             ["user_id", "order_id"],
-            as_index=False
+            as_index=False,
+            dropna=False
         )
         .agg(
             order_revenue=("revenue", "sum"),
@@ -2136,8 +1675,6 @@ elif dashboard_section == "Data Quality & Diagnostics":
 
     # Investigate Silver-layer item prices and quantities
 
-    silver_data = "s3://globalpartners-project-sampollack/silver/order-items/"
-
     silver_df = load_parquets(silver_data)
 
     # Calculate base item revenue
@@ -2181,10 +1718,6 @@ elif dashboard_section == "Data Quality & Diagnostics":
 
 
     # Compare Bronze and Silver order-item records
-
-    bronze_path = (
-        "s3://globalpartners-project-sampollack/bronze/order_items/"
-    )
 
     bronze_df = load_parquets(bronze_path)
 
