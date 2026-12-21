@@ -22,3 +22,6 @@ venv/
 
 # IDE
 .vscode/
+
+# Local ETL validation utilities
+validate_integrated_gold.py
