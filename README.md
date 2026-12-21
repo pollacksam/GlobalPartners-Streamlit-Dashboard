@@ -2,7 +2,7 @@
 
 An end-to-end data engineering and business analytics project that transforms restaurant transactions into customer, sales and operational insights using AWS and Streamlit.
 
-## Project overview
+## Project Overview
 
 The platform separates ingestion, transformation, metric computation and presentation. Business calculations run upstream in PySpark, while Streamlit reads a consistent published release from Amazon S3. The dashboard supports customer analytics, sales and revenue, restaurant performance, and data quality diagnostics.
 
@@ -17,7 +17,7 @@ The platform separates ingestion, transformation, metric computation and present
 | Streamlit / pandas / Plotly | Interactive analytics |
 | GitHub Actions | Compilation, unit testing and dependency validation |
 
-## Architecture overview
+## Architecture Overview
 
 ![Pipeline system design](pipeline-system-design.png)
 
@@ -142,6 +142,16 @@ All eight recovered Gold datasets matched the record counts of the successful no
 
 Recovery is currently initiated manually, with subsequent recovery orchestration and monitoring handled automatically.
 
+### Encryption
+
+To maintain full encryption of the tools used within this pipeline, I had to create an AWS Secret for my Microsoft SQL Server credentials, minimum-permissions IAM roles for data ingestion and transformations, and a secrets.toml file that stores my AWS access key credentials.
+
+I first created a Secret for my admin-level SQL Server credentials. This Secret was called within a custom permission policy for my bronze-layer Glue job assigned IAM role to get and describe. This method of storing the credentials within an AWS Secret and writing a minimum-permission policy only to the IAM role running the bronze-layer Glue job minimizes the Secret’s exposure to security threats and protects sensitive data within my database.
+
+In addition to getting and describing my Secret, I assigned the Glue IAM role to the AmazonS3FullAccess and AWSGlueServiceRole permissions policies as these would be necessary for the Glue job to perform the overwrite commands to my S3 bucket.
+
+Finally, to load my S3 data into Streamlit, I first created a secrets.toml file that stores my AWS access key ID, AWS secret access key, and AWS default region. This file was then called using Streamlit’s built-in function st.secrets[] so as to avoid writing sensitive AWS keys into my GitHub public repo. To confirm security for the AWS keys, I also ensure to list my secrets.toml file in my .gitignore file, preventing the file from pushing to my repo.
+
 ## Metrics
 
 ### Customer Lifetime Value (CLV).
@@ -174,8 +184,11 @@ To couple the sales performance overview, I included a comparison between loyalt
 
 Finally, I identified the top 10 best and worst performing locations by calculating restaurant-level total revenue, average order value, and granular-level order trends. Restaurant location rankings were determined by total revenue generated. These rankings are visually summarized using bar charts and detailed tables. I also included a restaurant-level anomaly analysis to further dive into the restaurants from which the anomalous order records were ordered from. This analysis provides additional context into the decision to flag anomalous records within the dataset as well as actionable insights to take with the restaurants that appear in this analysis.
 
+### Pricing & Discount Effectiveness
 
-## Consistent dataset publication
+While not included in my final dashboard, I wanted to note the request for discounted pricing metrics and why they were not analyzed. Discounts are considered as any option_price value < 0. However, when performing the exploratory data analysis, I concluded that there were no option_price values that met this criteria. Therefore, we had a source data limitation to be able to perform any sort of discount effectiveness analysis, hence my decision to exclude these metrics from the final dashboard.
+
+## Consistent Dataset Publication
 
 The Gold job publishes eight datasets under execution-specific paths. The dashboard resolves `gold/current.json` once per cached release and uses the dataset paths and upstream lineage recorded in that manifest. It validates release identity, expected paths and record counts rather than combining independently updated legacy folders. Failed or incomplete processing should not be treated as a new published release. Diagnostic views use the Bronze and Silver inputs associated with the same Gold release.
 
@@ -192,7 +205,7 @@ The Gold job publishes eight datasets under execution-specific paths. The dashbo
 
 These are reference counts from the validated dataset, not fixed expectations for future source refreshes. Analytical datasets can contain multiple filter or period variants per customer.
 
-## Security and cost optimization
+## Security and Cost Optimization
 
 - The Streamlit identity reads the published release pointer and versioned dataset prefixes, with prefix-restricted listing. Legacy dataset access was removed and all four dashboard sections remained functional.
 - RDS is stopped between extraction runs. Dashboard operation does not require a running source database. Storage and backup charges may continue, and AWS automatically restarts stopped instances after seven days.
@@ -201,7 +214,7 @@ These are reference counts from the validated dataset, not fixed expectations fo
 - CloudWatch job and recovery Lambda logs are retained for 90 days; interactive Glue session logs for 30 days.
 - Historical release cleanup is deferred to protect lineage. Actual billed savings have not been measured.
 
-## Repository structure
+## Repository Structure
 
 ```text
 .github/workflows/ci.yml       CI checks
@@ -215,7 +228,7 @@ requirements.txt               Application dependencies
 OPERATIONS.md                  Operational runbook
 ```
 
-## Local development and deployment
+## Local Development and Deployment
 
 Use Python 3.14 to match CI and the deployed Streamlit runtime. From the repository root in PowerShell:
 
@@ -236,7 +249,7 @@ The test credentials above are dummy values for mocked tests only. Use a separat
 
 GitHub Actions checks compilation, the recovery unit suite and dependency consistency. Deploy application changes only after reviewing the diff and passing CI; verify the live dashboard after deployment or reboot. AWS infrastructure changes are managed separately from application deployment.
 
-## Operational scope and limitations
+## Operational Scope and Limitations
 
 Recovery initiation and normal refreshes are manual. EventBridge advances existing recovery attempts but does not automatically discover every failed original workflow. Recovery requires a committed Bronze checkpoint; it does not replace a failed initial extraction. The controller is bounded by attempt limits and deadlines. This is a validated project implementation, not a claim of unattended production availability or comprehensive disaster recovery. See [OPERATIONS.md](OPERATIONS.md) for maintenance, validation and rollback guidance.
 
